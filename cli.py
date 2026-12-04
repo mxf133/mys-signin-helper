@@ -290,7 +290,7 @@ def main():
         res = core.sign_once(keys, True)
         sys.exit(0 if res.get("ok") else 1)
     elif args.action == "task":
-        res = core.create_task(args.time or core.load_settings().get("task_time", "09:05"),
+        res = core.create_task(args.time or core.load_settings().get("task_time", core.DEFAULT_TASK_TIME),
                                run_level=args.run_level or "")
         # 提权运行时（父进程拿不到返回值）把结论落盘给父进程读
         core.write_task_result(res)

@@ -21,7 +21,7 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 APP_TITLE = "米游社签到助手"
-APP_SUB = "原神 · 崩坏：星穹铁道 · 绝区零 · 米游社每日签到"
+APP_SUB = "原神 · 崩坏：星穹铁道 · 绝区零 · 星布谷地 · 米游社每日签到"
 # 版本号不在这里写死：唯一来源是 core.VERSION（见下方 import core 之后）
 
 # 4K 屏上 Windows 缩放常为 150%~200%。进程若未声明 DPI 感知，系统会把整个
@@ -353,9 +353,9 @@ class App:
         r = self.root
         r.title(APP_TITLE)
         r.configure(bg=BG)
-        r.geometry("%dx%d" % (px(900), px(760)))
-        r.minsize(px(840), px(680))
-        self._center(900, 760)
+        r.geometry("%dx%d" % (px(900), px(880)))
+        r.minsize(px(840), px(800))
+        self._center(900, 880)
         self._set_icon()
 
         r.columnconfigure(0, weight=1)
@@ -405,13 +405,18 @@ class App:
 
         cards = tk.Frame(r, bg=BG)
         cards.grid(row=2, column=0, sticky="ew", padx=px(18), pady=(px(8), 0))
-        for i in range(len(core.GAMES)):
-            cards.columnconfigure(i, weight=1, uniform="game")
+        # 卡片按每行 2 张排：4 个游戏一行放 4 张会把「UID · 昵称」挤到换行，
+        # 两列布局下每张卡片有足够宽度，也方便以后再加游戏。
+        COLS = 2
+        for c in range(COLS):
+            cards.columnconfigure(c, weight=1, uniform="game")
         for i, cfg in enumerate(core.GAMES):
+            row, col = divmod(i, COLS)
             card = GameCard(cards, cfg["key"], cfg["name"], self.do_sign_one,
                             self.on_game_toggled)
-            card.grid(row=0, column=i, sticky="nsew",
-                      padx=(0, px(8)) if i == 0 else (px(8), 0))
+            card.grid(row=row, column=col, sticky="nsew",
+                      padx=(0, px(8)) if col == 0 else (px(8), 0),
+                      pady=(0, px(10)) if row == 0 else 0)
             self.cards[cfg["key"]] = card
             self.buttons.append(card.btn)
 
@@ -437,7 +442,7 @@ class App:
         row2.pack(fill="x", padx=px(18), pady=(px(10), 0))
         tk.Label(row2, text="每天自动签到时间", bg=CARD, fg=SUBTEXT,
                  font=F_SMALL).pack(side="left", padx=(0, px(8)))
-        self.time_var = tk.StringVar(value="09:05")
+        self.time_var = tk.StringVar(value=core.DEFAULT_TASK_TIME)
         ent = tk.Entry(row2, textvariable=self.time_var, width=7, font=(FONT, 10),
                        bd=1, relief="solid", justify="center",
                        highlightthickness=0, bg="#ffffff", fg=TEXT)
@@ -645,7 +650,7 @@ class App:
     # ------------------------------------------------------------ 状态刷新
     def _load_local(self):
         st = core.local_state()
-        self.time_var.set(st.get("task_time") or "09:05")
+        self.time_var.set(st.get("task_time") or core.DEFAULT_TASK_TIME)
         self.notify_ok.set(bool(st.get("notify_on_success", True)))
         self._render(st)
         tail = core.read_log_tail(80)
@@ -681,7 +686,7 @@ class App:
                 text="每日自动签到：检测到 %d 个重复任务，一天会签多次，请点「开启 / 更新」清理"
                      % (len(dups) + 1), fg=BAD)
         elif td["exists"]:
-            t = td.get("time") or st.get("task_time") or "09:05"
+            t = td.get("time") or st.get("task_time") or core.DEFAULT_TASK_TIME
             if td.get("time") and td.get("mode") == "task":
                 self.time_var.set(td["time"])
             bad = core.task_failure_hint(td, short=True)
@@ -750,6 +755,10 @@ class App:
             # 于是只查状态、不签到（"明明没签，打开程序也不动"就是这么来的）。
             pending = [k for k in core.selected_games()
                        if not core.signed_today(games.get(k))]
+            if not core.selected_games():
+                # 一个都没勾：没有可查也没有可签，直接返回空结果，
+                # 不去打扰米游社接口，也不弹通知。
+                return {"ok": False, "games": {}}
             res = core.sign_once(force_info=not pending, on_log=self._log_cb,
                                  gate=True)
             # 首次运行顺手补一次角色信息，失败不影响主流程
@@ -843,6 +852,9 @@ class App:
     # ------------------------------------------------------------ 具体动作
     def do_sign_all(self, source="手动签到"):
         picked = core.selected_games()
+        if not picked:
+            self.set_status("没有勾选任何游戏，请先在卡片上勾选「参与签到」", WARN)
+            return
         if len(picked) == 1:
             label = "%s 签到完成" % core.game_name(picked[0])
         else:
@@ -859,31 +871,27 @@ class App:
     def on_game_toggled(self, key, flag):
         """勾选框变动：立刻落盘 + 刷新卡片样式（下次签到/定时任务都用这个选择）。"""
         card = self.cards.get(key)
-        if not any(c.picked.get() for c in self.cards.values()):
-            # 不允许一个都不选：把刚取消的这个勾回去，并提示
-            if card:
-                card.set_selected(True)
-            self.set_status("至少要保留一个游戏，已还原", WARN)
-            return
         if card:
             card._apply_picked()
         picked = [k for k in core.GAME_KEYS if self.cards[k].picked.get()]
         core.save_selected_games(picked)
-        self.set_status("将签到：%s"
-                        % "、".join(core.game_name(k) for k in core.selected_games()),
-                        SUBTEXT)
+        if picked:
+            self.set_status("将签到：%s"
+                            % "、".join(core.game_name(k) for k in picked), SUBTEXT)
+        else:
+            self.set_status("当前没有勾选任何游戏，自动签到不会签任何东西", WARN)
 
     def set_all_games(self, flag):
-        """全选 / 全不选。全不选没有意义，直接提示并忽略。"""
-        if not flag:
-            self.set_status("至少要保留一个游戏", WARN)
-            return
+        """全选 / 全不选。v3.3.0 起允许一个都不选（默认状态）。"""
         for card in self.cards.values():
-            card.set_selected(True)
-        core.save_selected_games(list(core.GAME_KEYS))
-        self.set_status("将签到：%s"
-                        % "、".join(core.game_name(k) for k in core.GAME_KEYS),
-                        SUBTEXT)
+            card.set_selected(flag)
+        core.save_selected_games(list(core.GAME_KEYS) if flag else [])
+        if flag:
+            self.set_status("将签到：%s"
+                            % "、".join(core.game_name(k) for k in core.GAME_KEYS),
+                            SUBTEXT)
+        else:
+            self.set_status("已全部取消勾选，自动签到不会签任何东西", WARN)
 
     def do_sign_one(self, key):
         name = core.game_name(key)

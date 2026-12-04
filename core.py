@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """米游社每日签到助手 —— 核心逻辑层
 
-支持原神、崩坏：星穹铁道（国服 · 米游社账号）。
+支持原神、崩坏：星穹铁道、绝区零、星布谷地（国服 · 米游社账号）。
 本模块不含任何界面代码，供 app.pyw（图形界面）与 cli.py（命令行）共用。
 
 凭据使用 Windows DPAPI 加密保存，只有当前 Windows 用户能够解密；
-签到接口由 genshin.py 提供，原神对应 x-rpc-signgame: hk4e，
-崩铁对应 x-rpc-signgame: hkrpg。
+原神 / 崩铁 / 绝区零的签到接口由 genshin.py 提供（原神 x-rpc-signgame: hk4e，
+崩铁 hkrpg，绝区零 zzz）；星布谷地不在 genshin 库的 Game 枚举里，走本模块
+自建的 `event/luna/hyg` 通道（见 _LUNA_GAMES）。
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ SETTINGS_FILE = BASE / "settings.json"
 LOGIN_URL = "https://www.miyoushe.com/sr/"
 
 # 版本号：界面标题栏、检查更新、打包脚本都从这里取，避免多处各写一份。
-VERSION = "3.2.6"
+VERSION = "3.3.0"
 
 # 检查更新要查的仓库（GitHub Releases）。
 GITHUB_REPO = "mxf133/mys-signin-helper"
@@ -92,7 +93,11 @@ SESSION_COOKIE_NAMES = (
     "ltuid", "ltuid_v2", "ltmid_v2",
 )
 
-DEFAULT_SETTINGS = {"task_time": "09:05", "selected_games": None,
+# 默认每天 00:05 签到（米游社每日签到跨零点刷新，早签不漏签）。
+# selected_games 默认空列表 = 一个游戏都不勾：用户必须自己选要签哪些，
+# 避免升级后凭空多签一个没在玩的游戏（v3.3.0 起的行为）。
+DEFAULT_TASK_TIME = "00:05"
+DEFAULT_SETTINGS = {"task_time": DEFAULT_TASK_TIME, "selected_games": [],
                     "notify_on_success": True}
 MAX_LOG_LINES = 400
 
@@ -100,13 +105,43 @@ MAX_LOG_LINES = 400
 # signgame 即米哈游接口的 x-rpc-signgame 头（展示/排错用）。
 # 注意 signgame 的取值来自 genshin 库 daily.py 里的硬映射，不是 Game 的 value：
 # GENSHIN->hk4e、STARRAIL->hkrpg、ZZZ->zzz。
+#
+# 星布谷地（Petit Planet，2026-12-04 公测）不在 genshin 库 1.7.x 的 Game 枚举里，
+# 所以它没有 enum，而是走下面 _LUNA_GAMES 的自建通道：同样是
+# `event/luna/<段>` 那套接口，段名 hyg，biz=planet，act_id 如下。
 GAMES = (
     {"key": "genshin", "name": "原神", "enum": "GENSHIN", "signgame": "hk4e"},
     {"key": "starrail", "name": "崩坏：星穹铁道", "enum": "STARRAIL", "signgame": "hkrpg"},
     {"key": "zzz", "name": "绝区零", "enum": "ZZZ", "signgame": "zzz"},
+    {"key": "planet", "name": "星布谷地", "enum": None, "signgame": "hyg"},
 )
 GAME_KEYS = tuple(g["key"] for g in GAMES)
 GAME_BY_KEY = {g["key"]: g for g in GAMES}
+
+# genshin 库不认识、需要自己发请求的游戏（key -> 参数）。
+# 三个值都是从米游社《星布谷地》版区「每日签到」H5 页面实测抓出来的：
+#   活动页  https://act.mihoyo.com/planet/community/signin/index.html
+#           #/pages/index?act_id=e202611241658231&biz=planet
+#   接口    https://api-takumi.mihoyo.com/event/luna/hyg/{home,info,sign,award}
+#   角色    game_biz=hyg_cn（米游社 game_id=10、en_name=planet）
+# act_id 一旦变（活动换期）签到会返回 -500001，届时改这里即可。
+_LUNA_GAMES = {
+    "planet": {
+        "segment": "hyg",            # event/luna/<segment>
+        "act_id": "e202611241658231",
+        "game_biz": "hyg_cn",        # binding/api/getUserGameRolesByCookie
+        "base": "https://api-takumi.mihoyo.com/event/luna/hyg",
+    },
+}
+# DS 签名用的盐（与 genshin 库 constants.DS_SALT["cn_signin"] 一致）
+_DS_SALT_SIGNIN = "LyD1rXqMv2GJhnwdvCBjFOKGiKuLY3aO"
+_UA_APP = ("Mozilla/5.0 (Linux; Android 12) miHoYoBBS/2.70.1 "
+           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+
+
+def is_luna_game(key: str) -> bool:
+    """这个游戏是否走自建通道（genshin 库不支持）。"""
+    return key in _LUNA_GAMES
 
 
 def game_name(key: str) -> str:
@@ -227,23 +262,34 @@ def save_settings(**kw) -> dict:
 def selected_games() -> list:
     """用户勾选要签到的游戏 key 列表（存在 settings.json）。
 
-    三重兜底，保证任何情况下都返回一个非空且合法的列表：
-    非列表（None / 字符串）、含未知 key、空列表 —— 一律退回"全部游戏"。
-    这样旧版 settings.json（压根没有这个键）升级上来也天然是全选。
+    v3.3.0 起默认是**空列表**（一个都不勾），用户必须自己在界面上选。
+    以前这里对"空 / 非列表 / 全是未知 key"一律退回"全部游戏"，理由是
+    怕出现"什么都不签"；但那会让升级后凭空多签没在玩的游戏（星布谷地
+    12-04 公测后尤其明显）。现在只做合法性过滤，不做任何兜底填充：
+      · 非列表（None / 字符串）→ 视为空，不签
+      · 含未知 key → 滤掉
     """
     raw = load_settings().get("selected_games")
     if not isinstance(raw, list):
-        return list(GAME_KEYS)
-    keys = [k for k in GAME_KEYS if k in raw]   # 按 GAMES 顺序，顺带滤掉未知 key
-    return keys or list(GAME_KEYS)
+        return []
+    return [k for k in GAME_KEYS if k in raw]      # 按 GAMES 顺序，顺带滤掉未知 key
 
 
 def save_selected_games(keys) -> list:
+    """保存勾选结果。允许存空列表（= 一个游戏都不签）。"""
     keys = [k for k in GAME_KEYS if k in (keys or [])]
-    if not keys:
-        keys = list(GAME_KEYS)      # 一个都不选等于全选，避免出现"什么都不签"
     save_settings(selected_games=keys)
     return keys
+
+
+def _selected_names_text() -> str:
+    """勾选的游戏名，用于"已开启自动签到：…签到 X、Y"这类文案。
+
+    一个都没勾时不能拼出空串（会变成"后台签到 "这种半截话），
+    改成明确提示用户去勾选。
+    """
+    names = [game_name(k) for k in selected_games()]
+    return "、".join(names) if names else "（尚未勾选任何游戏，任务不会签到任何东西）"
 
 
 def load_state() -> dict:
@@ -1374,16 +1420,28 @@ async def _accounts_async(on_log=None) -> dict:
     for a in raw or []:
         gname = str(getattr(a, "game", ""))
         for key, cfg in GAME_BY_KEY.items():
-            if gname.endswith(cfg["enum"]):
-                old = out.get(key)
-                # 同游戏多角色时保留等级最高的那个
-                if old is None or (getattr(a, "level", 0) or 0) > (old.get("level") or 0):
-                    out[key] = {
-                        "uid": str(getattr(a, "uid", "")),
-                        "nickname": getattr(a, "nickname", "") or "",
-                        "level": getattr(a, "level", None),
-                        "server": str(getattr(a, "server", "") or ""),
-                    }
+            # 星布谷地没有 enum（genshin 库不认识），下面单独查
+            if not cfg.get("enum") or not gname.endswith(cfg["enum"]):
+                continue
+            old = out.get(key)
+            # 同游戏多角色时保留等级最高的那个
+            if old is None or (getattr(a, "level", 0) or 0) > (old.get("level") or 0):
+                out[key] = {
+                    "uid": str(getattr(a, "uid", "")),
+                    "nickname": getattr(a, "nickname", "") or "",
+                    "level": getattr(a, "level", None),
+                    "server": str(getattr(a, "server", "") or ""),
+                }
+
+    # 自建通道的游戏（星布谷地）单独查角色
+    for key in _LUNA_GAMES:
+        try:
+            import aiohttp
+            async with aiohttp.ClientSession() as session:
+                out[key] = await _luna_account(session, cookies, _LUNA_GAMES[key])
+        except Exception as e:
+            emit("%s：获取角色失败（%s）" % (game_name(key), e))
+
     if out:
         st = load_state()
         accs = st.setdefault("accounts", {})
@@ -1463,6 +1521,195 @@ def release_sign_lock():
         pass
 
 
+# ---------------------------------------------------------------- 自建签到通道
+#
+# 星布谷地不在 genshin 库的 Game 枚举里，只能自己发请求。接口形状和库里
+# daily.py 那套完全一致（event/luna/<段>/{home,info,sign,award}），差别只有：
+#   · 段名 hyg（库里只有 hk4e/hkrpg/zzz/bh3/nxx）
+#   · 需要带 x-rpc-signgame: hyg
+#   · 角色列表用 game_biz=hyg_cn 查
+# 请求头刻意照抄库在国服下的取值（app_version / client_type / device_id / ds），
+# 这样风控特征和原神、崩铁保持一致，不额外引入新的封号面。
+
+def _luna_ds() -> str:
+    """签到接口的 DS 头：md5(salt=..&t=..&r=..)，与库 generate_dynamic_secret 同款。"""
+    import hashlib
+    import random
+    import string
+    t = int(time.time())
+    r = "".join(random.choices(string.ascii_letters, k=6))
+    h = hashlib.md5(("salt=%s&t=%s&r=%s"
+                     % (_DS_SALT_SIGNIN, t, r)).encode()).hexdigest()
+    return "%s,%s,%s" % (t, r, h)
+
+
+def _luna_headers(cookies: dict, segment: str) -> dict:
+    return {
+        "Cookie": "; ".join("%s=%s" % (k, v) for k, v in cookies.items()),
+        "User-Agent": _UA_APP,
+        "Referer": "https://act.mihoyo.com/",
+        "Origin": "https://act.mihoyo.com",
+        "x-rpc-signgame": segment,
+        "x-rpc-app_version": "2.70.1",
+        "x-rpc-client_type": "5",
+        "x-rpc-device_id": str(uuid.uuid4()),
+        "x-rpc-sys_version": "12",
+        "x-rpc-platform": "android",
+        "x-rpc-channel": "miyousheluodi",
+        "x-rpc-captcha_version": "v4",
+        "x-rpc-gt_version": "v4",
+        "x-rpc-lang": "zh-cn",
+        "ds": _luna_ds(),
+    }
+
+
+class LunaError(Exception):
+    """自建通道的错误，带上 retcode 方便界面区分"要重新登录"。"""
+
+    def __init__(self, message, retcode=None):
+        super().__init__(message)
+        self.retcode = retcode
+
+
+async def _luna_request(session, method, url, cookies, segment, *,
+                        params=None, body=None):
+    """发一次请求并解包；retcode != 0 时抛 LunaError。"""
+    import aiohttp
+    kw = {"headers": _luna_headers(cookies, segment)}
+    if params:
+        kw["params"] = params
+    if body is not None:
+        kw["json"] = body
+    try:
+        async with session.request(method, url, **kw) as r:
+            raw = await r.read()
+    except aiohttp.ClientError as e:
+        raise LunaError("网络请求失败：%s" % e)
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        raise LunaError("接口返回了非 JSON 内容（HTTP %s）" % r.status)
+    rc = data.get("retcode")
+    if rc not in (0, None):
+        raise LunaError(data.get("message") or "接口返回 retcode=%s" % rc,
+                        retcode=rc)
+    return data.get("data") or {}
+
+
+async def _luna_account(session, cookies, cfg) -> dict:
+    """查这个游戏下的角色（同游戏多角色取等级最高的）。"""
+    url = "https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie"
+    data = await _luna_request(session, "GET", url, cookies, cfg["segment"],
+                                params={"game_biz": cfg["game_biz"]})
+    roles = data.get("list") or []
+    if not roles:
+        raise LunaError("账号下没有绑定星布谷地角色（先去游戏里建号再来签）")
+    best = max(roles, key=lambda a: a.get("level") or 0)
+    return {"uid": str(best.get("game_uid") or ""),
+            "nickname": best.get("nickname") or "",
+            "level": best.get("level"),
+            "server": str(best.get("region") or "")}
+
+
+async def _luna_sign_async(key, cookies, force_info, emit) -> dict:
+    """星布谷地签到。返回结构与 _sign_many_async 里单个游戏的结果一致。"""
+    import aiohttp
+    cfg = _LUNA_GAMES[key]
+    name = game_name(key)
+    res = {"ok": False, "status": "error", "message": "", "reward": None,
+           "days": None, "signed_today": None, "ts": now_str(), "name": name}
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            acc = await _luna_account(session, cookies, cfg)
+        except LunaError as e:
+            res["status"] = "failed"
+            res["message"] = "获取角色失败：%s" % e
+            emit("%s：%s" % (name, res["message"]))
+            return res
+
+        # 角色信息顺手写回 state.json，界面卡片上才显示得出 UID / 昵称
+        try:
+            st = load_state()
+            st.setdefault("accounts", {})[key] = acc
+            _write_json(STATE_FILE, st)
+        except Exception:
+            pass
+
+        base = cfg["base"]
+        common = {"act_id": cfg["act_id"], "region": acc["server"],
+                  "uid": acc["uid"], "lang": "zh-cn"}
+
+        if not force_info:
+            try:
+                await _luna_request(session, "POST", base + "/sign", cookies,
+                                    cfg["segment"], params={"lang": "zh-cn"},
+                                    body={"act_id": cfg["act_id"],
+                                          "region": acc["server"],
+                                          "uid": acc["uid"]})
+                res["status"] = "claimed"
+                res["ok"] = True
+                res["message"] = "签到成功"
+                emit("%s：签到成功" % name)
+            except LunaError as e:
+                # -5003 / "已签到" 都算今天签过了，不算失败
+                msg = str(e)
+                if e.retcode == -5003 or "已签" in msg or "重复" in msg:
+                    res["status"] = "already"
+                    res["ok"] = True
+                    res["message"] = "今天已经签到过了"
+                    emit("%s：%s" % (name, res["message"]))
+                elif e.retcode in (-100, 10001):
+                    res["status"] = "invalid_cookie"
+                    res["message"] = ("登录凭据已失效或不完整（游戏签到需要有效的 "
+                                      "cookie_token 会话），请点「登录米游社」重新登录")
+                    emit("%s：%s" % (name, res["message"]))
+                    save_state(sign_ready=False)
+                    return res
+                else:
+                    res["status"] = "failed"
+                    res["message"] = "签到失败：%s" % msg
+                    emit("%s：%s" % (name, res["message"]))
+
+        # 查状态 + 本月奖励表（拿今天发的是什么）
+        try:
+            info = await _luna_request(session, "GET", base + "/info", cookies,
+                                       cfg["segment"], params=common)
+            res["days"] = info.get("total_sign_day")
+            res["signed_today"] = bool(info.get("is_sign"))
+            if res["status"] == "claimed":
+                try:
+                    home = await _luna_request(session, "GET", base + "/home",
+                                               cookies, cfg["segment"],
+                                               params={"act_id": cfg["act_id"],
+                                                       "lang": "zh-cn"})
+                    awards = home.get("awards") or []
+                    idx = (res["days"] or 0) - 1
+                    if 0 <= idx < len(awards):
+                        a = awards[idx]
+                        res["reward"] = "%s ×%s" % (a.get("name"), a.get("cnt"))
+                        res["message"] = "签到成功，获得 " + res["reward"]
+                except Exception:
+                    pass
+            if force_info:
+                res["ok"] = True
+                res["status"] = "info"
+                res["message"] = "本月累计签到 %s 天，今日%s" % (
+                    res["days"], "已签到" if res["signed_today"] else "未签到")
+            emit("%s：本月累计签到 %s 天，今日状态：%s"
+                 % (name, res["days"], "已签到" if res["signed_today"] else "未签到"))
+        except LunaError as e:
+            if e.retcode in (-100, 10001):
+                res["status"] = "invalid_cookie"
+                res["message"] = ("登录凭据已失效或不完整（游戏签到需要有效的 "
+                                  "cookie_token 会话），请点「登录米游社」重新登录")
+                save_state(sign_ready=False)
+            elif res["status"] == "error":
+                res["message"] = "查询状态失败：%s" % e
+            emit("%s：%s" % (name, res["message"]))
+    return res
+
+
 async def _sign_many_async(game_keys, force_info: bool, on_log) -> dict:
     ensure_usable_temp()      # 同上：必须在 import genshin 之前
     import genshin
@@ -1488,9 +1735,30 @@ async def _sign_many_async(game_keys, force_info: bool, on_log) -> dict:
         emit(msg)
         return out
 
+    # 星布谷地走自建通道，不经过 genshin 客户端
+    luna_keys = [k for k in game_keys if is_luna_game(k)]
+    lib_keys = [k for k in game_keys if not is_luna_game(k)]
+
+    for k in luna_keys:
+        res = out[k]
+        try:
+            res.update(await _luna_sign_async(k, cookies, force_info, emit))
+        except Exception as e:
+            if res["status"] == "error":
+                res["message"] = "请求异常：%s: %s" % (type(e).__name__, e)
+            emit("%s：请求异常 %s: %s" % (res["name"], type(e).__name__, e))
+
+    if not lib_keys:
+        for k in game_keys:
+            r = out[k]
+            save_game_state(k, last_run=r["ts"], status=r["status"],
+                            message=r["message"], days=r["days"],
+                            signed_today=r["signed_today"], reward=r.get("reward"))
+        return out
+
     client = _make_client(cookies)
     try:
-        for k in game_keys:
+        for k in lib_keys:
             res = out[k]
             game = _game_enum(genshin, k)
             try:
@@ -1569,6 +1837,12 @@ def sign_once(game_keys=None, force_info: bool = False, on_log=None,
     keys = tuple(k for k in keys if k in GAME_BY_KEY)
 
     emit = _emit_factory(on_log)
+    if not keys:
+        # v3.3.0 起默认一个游戏都不勾。空选择不是错误，但要明说，
+        # 否则界面上只看到"什么都没发生"，用户会以为签到坏了。
+        emit("没有勾选任何要签到的游戏，本次未签到（请在界面上勾选后再试）")
+        return {"ok": False, "games": {},
+                "message": "没有勾选任何要签到的游戏"}
     locked = False
     if not force_info:
         locked = acquire_sign_lock(120.0 if gate else 45.0)
@@ -2078,10 +2352,10 @@ def task_detail(use_cache: bool = True) -> dict:
             pass
     elif _run_key_enabled():
         out.update(exists=True, mode="runkey",
-                   time=load_settings().get("task_time") or "09:05")
+                   time=load_settings().get("task_time") or DEFAULT_TASK_TIME)
     elif _startup_enabled():
         out.update(exists=True, mode="startup",
-                   time=load_settings().get("task_time") or "09:05")
+                   time=load_settings().get("task_time") or DEFAULT_TASK_TIME)
 
     _TASK_CACHE.update(at=_t.time(), data=dict(out))
     return out
@@ -2313,7 +2587,7 @@ def setup_toast(on_log=None) -> dict:
     return {"ok": False, "message": msg}
 
 
-def create_task_elevated(time_str: str = "09:05", on_log=None,
+def create_task_elevated(time_str: str = DEFAULT_TASK_TIME, on_log=None,
                          run_level: str = "") -> dict:
     """用管理员权限注册计划任务（UAC 一次），成功后按子进程写的结论更新状态。
 
@@ -2426,11 +2700,11 @@ def _pythonw_exe() -> str:
     return ""
 
 
-def create_task(time_str: str = "09:05", on_log=None,
+def create_task(time_str: str = DEFAULT_TASK_TIME, on_log=None,
                 run_level: str = "") -> dict:
     emit = _emit_factory(on_log)
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", time_str or ""):
-        msg = "时间格式不对，应为 HH:MM（例如 09:05）"
+        msg = "时间格式不对，应为 HH:MM（例如 %s）" % DEFAULT_TASK_TIME
         emit(msg)
         return {"ok": False, "message": msg}
 
@@ -2497,7 +2771,7 @@ def create_task(time_str: str = "09:05", on_log=None,
         _dedupe_tasks(created_name, emit)
         save_settings(task_time=time_str, autostart="task")
         msg = "已开启每日自动签到：每天 %s 后台签到 %s" % (
-            time_str, "、".join(game_name(k) for k in selected_games()))
+            time_str, _selected_names_text())
         if level == "HighestAvailable":
             msg += "（已按本机情况设为管理员权限运行，运行时不会弹 UAC）"
         emit(msg)
@@ -2512,7 +2786,7 @@ def create_task(time_str: str = "09:05", on_log=None,
             _TASK_CACHE["at"] = 0.0
             save_settings(task_time=time_str, autostart=mode_h or "task")
             msg = ("已开启每日自动签到：每天 %s 后台签到 %s（由通知助手注册）"
-                   % (time_str, "、".join(game_name(k) for k in selected_games())))
+                   % (time_str, _selected_names_text()))
             emit(msg)
             return {"ok": True, "message": msg, "mode": mode_h or "task"}
         last_detail = last_detail or ("助手方式：%s" % mode_h)
@@ -2648,7 +2922,7 @@ def local_state() -> dict:
         # 用它在界面上区分"登录了"和"登录了但签到凭据不完整"。
         "sign_ready": st.get("sign_ready"),
         "login_time": st.get("login_time"),
-        "task_time": settings.get("task_time", "09:05"),
+        "task_time": settings.get("task_time", DEFAULT_TASK_TIME),
         "notify_on_success": notify_on_success(),
         "selected": sel,
         "game_list": detail,
