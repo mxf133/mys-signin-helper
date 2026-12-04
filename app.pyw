@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
@@ -353,9 +354,9 @@ class App:
         r = self.root
         r.title(APP_TITLE)
         r.configure(bg=BG)
+        # 窗口尺寸先给个初值，真正的大小等界面搭完后由 _fit_window 按
+        # 「内容实际需要多高」和「屏幕能给多高」定（见 _build 末尾）。
         r.geometry("%dx%d" % (px(900), px(880)))
-        r.minsize(px(840), px(800))
-        self._center(900, 880)
         self._set_icon()
 
         r.columnconfigure(0, weight=1)
@@ -493,12 +494,20 @@ class App:
         wrap.grid(row=1, column=0, sticky="nsew", padx=px(14), pady=(0, px(14)))
         wrap.columnconfigure(0, weight=1)
         wrap.rowconfigure(0, weight=1)
+        # height 只影响"想要多高"，真正决定显示多少行的是窗口给到的高度。
+        # 这里把请求高度设小（2 行），把空间分配权交给 grid 的 weight，
+        # 再用 wrap 的 minsize 兜住下限——这样窗口被压小时日志区不会被挤没，
+        # 窗口够大时又能吃掉所有多余空间。
         self.log = tk.Text(wrap, bg=LOG_BG, fg="#3d4450", font=F_MONO, bd=0,
-                           relief="flat", wrap="word", height=6,
+                           relief="flat", wrap="word", height=2,
                            padx=px(10), pady=px(8),
                            highlightthickness=0, insertbackground=LOG_BG,
                            state="disabled")
         self.log.grid(row=0, column=0, sticky="nsew")
+        # 日志区至少要能显示几行，否则日志等于没有。grid 的 minsize 不会像
+        # grid_propagate(False) 那样把尺寸锁死——窗口够大时它照样能吃掉多余空间。
+        wrap.rowconfigure(0, weight=1, minsize=px(100))
+        wrap.columnconfigure(0, weight=1, minsize=px(200))
         sb = tk.Scrollbar(wrap, command=self.log.yview, width=px(11))
         sb.grid(row=0, column=1, sticky="ns")
         self.log.configure(yscrollcommand=sb.set)
@@ -520,6 +529,59 @@ class App:
         self.update_lbl.bind("<Button-1>", lambda _e: self.do_check_update())
         self.update_lbl.bind("<Enter>", lambda _e: self.update_lbl.configure(fg=ACCENT_A))
         self.update_lbl.bind("<Leave>", lambda _e: self.update_lbl.configure(fg=ACCENT_D))
+
+        # 界面搭完了，现在知道内容到底要多大，按屏幕可用区域定窗口尺寸
+        self._fit_window()
+
+    def _fit_window(self):
+        """按「内容实际需要多大」和「屏幕能给多大」决定窗口尺寸。
+
+        以前是 geometry(固定 900x880) + minsize(固定)：4 张卡片改成 2×2 之后
+        内容变高，固定高度不够，grid 会把日志区（唯一带 weight 的行）压到只剩
+        两三行；DPI 放大后窗口甚至比屏幕还高，底部连状态栏都掉到屏幕外。
+
+        现在在界面搭完后调用：先让 Tk 算出内容的自然尺寸，再和屏幕工作区取小值。
+        窗口比屏幕矮时日志区照样能撑开，比屏幕高时自动收缩而不是溢出屏幕。
+        """
+        root = self.root
+        root.update_idletasks()
+
+        # 屏幕工作区（去掉任务栏），拿不到就按整屏减去经验余量
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        off_x, off_y = 0, 0
+        try:
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(
+                    0x0030, 0, ctypes.byref(rect), 0):     # SPI_GETWORKAREA
+                avail_w = rect.right - rect.left
+                avail_h = rect.bottom - rect.top
+                off_x, off_y = rect.left, rect.top
+            else:
+                raise OSError("no workarea")
+        except Exception:
+            avail_w, avail_h = sw, max(1, sh - px(56))
+        # 工作区再离谱也不能比屏幕大（多显示器 / 远程桌面下拿到过 0x0）
+        if avail_w <= 0 or avail_h <= 0 or avail_w > sw or avail_h > sh:
+            avail_w, avail_h = sw, max(1, sh - px(56))
+
+        # geometry 只管内容区，标题栏和边框要另算，留一点余量
+        margin = px(20)
+        max_w = max(px(620), avail_w - margin)
+        max_h = max(px(460), avail_h - margin)
+
+        # 内容自然尺寸（reqwidth/reqheight 已经是 DPI 换算后的实际像素）。
+        # 高度上额外给一点富余，让日志区能多显示几行，而不是刚好卡在最小值。
+        want_w = max(root.winfo_reqwidth(), px(900))
+        want_h = max(root.winfo_reqheight(), px(880)) + px(40)
+
+        use_w = min(want_w, max_w)
+        use_h = min(want_h, max_h)
+
+        # minsize 必须一起钳制，否则在小屏上最小尺寸反而把窗口顶出屏幕
+        root.minsize(min(px(820), max_w), min(px(460), max_h))
+        x = off_x + max(0, (avail_w - use_w) // 2)
+        y = off_y + max(0, int((avail_h - use_h) * 0.38))
+        root.geometry("%dx%d+%d+%d" % (use_w, use_h, x, y))
 
     def _center(self, w, h):
         w, h = px(w), px(h)
